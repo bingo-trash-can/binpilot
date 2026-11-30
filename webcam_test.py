@@ -8,6 +8,7 @@ from tracking import MotionDetector
 
 
 def record(source, output, seconds):
+    """Record an annotated single-camera MP4 for diagnostics; never opens a VEX connection."""
     camera = cv2.VideoCapture(source)
     writer = None
     detector = MotionDetector()

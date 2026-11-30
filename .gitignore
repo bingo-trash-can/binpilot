@@ -44,6 +44,7 @@ htmlcov/
 # BinPilot logs and local camera calibration
 *.log
 *.jsonl
+*.jsonl.[0-9]*
 /logs/
 /rig.json
 /rig.json.tmp
@@ -68,6 +69,13 @@ htmlcov/
 *.tmp
 *.bak
 
+# Private keys and local credentials
+*.pem
+*.key
+id_rsa
+id_ed25519
+known_hosts*
+
 # Operating-system metadata
 .DS_Store
 ._*
@@ -76,3 +84,7 @@ htmlcov/
 Thumbs.db
 Desktop.ini
 $RECYCLE.BIN/
+
+# Pi web-console device selections
+console.json
+console.tmp

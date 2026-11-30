@@ -264,3 +264,12 @@ BinPilot's serial/TCP client, dry-run packet log and simulated Brain implement t
 The simulator retains additional diagnostic fields in successful replies. Clients ignore those optional members. Its virtual serial device and TCP listener exercise application framing. Simulator physics timing, virtual sensors and synthetic images do not establish physical USB behavior, actual sensor accuracy or drivetrain performance.
 
 The physical V5 receiver remains the VEX team's implementation responsibility. A shared version identifier establishes format compatibility, while the acceptance tests establish the behavior required for integration.
+
+
+## Implementation note: optional Pi compatibility mode
+
+The Pi option `--allow-missing-feedback` is a deliberate relaxation of this specification, not a change to Communication Format v1 compliance. It accepts omitted or JSON `null` `body_velocity` and/or `omega` in otherwise successful version 1 replies. Each unavailable quantity is locally assumed zero and labeled as assumed in the monitor. Supplied values must still pass the normal validation. The Pi uses all valid supplied feedback. Without the option, the requirements above remain enforced.
+
+For compatibility mode only, the minimum successful response is `{"version":1,"ok":true}` followed by LF. Every request still requires an acknowledgement; errors and version mismatches are never ignored. The VEX watchdog, stop handling and drive semantics are unchanged. Firmware must omit unavailable measurements or send null, rather than fabricate measured zeros. An IMU is not required: wheel encoders may provide chassis velocity and yaw rate.
+
+This fallback uses camera object observations without compensation for missing chassis motion; it does not implement visual odometry. Accuracy during movement can therefore be reduced. Full measured feedback remains the target interface for the robot.

@@ -1,3 +1,4 @@
+"""Strict version/framing validation and explicit missing-feedback compatibility tests."""
 import unittest
 from unittest.mock import patch
 from adapters import Brain
@@ -45,3 +46,18 @@ class ProtocolTest(unittest.TestCase):
         self.assertTrue(wire.closed)
         self.assertEqual(len(wire.writes), 1)
         self.assertEqual(decode(wire.writes[0]), dict(version=1,type="stop"))
+
+    def test_optional_feedback_fallback(self):
+        result = validate_reply(dict(version=1, ok=True), True)
+        self.assertEqual(result["body_velocity"], [0, 0])
+        self.assertEqual(result["assumed_feedback"], ["body_velocity", "omega"])
+        result = validate_reply(dict(version=1, ok=True, body_velocity=[.2,-.1], omega=None), True)
+        self.assertEqual(result["body_velocity"], [.2,-.1])
+        self.assertEqual(result["assumed_feedback"], ["omega"])
+        for reply in (dict(version=2, ok=True), dict(version=1,ok=False),
+                      dict(version=1,ok=True,omega="bad"),
+                      dict(version=1,ok=True,body_velocity=[True,0])):
+            with self.subTest(reply=reply), self.assertRaises(ValueError):
+                validate_reply(reply, True)
+        with self.assertRaises(ValueError):
+            validate_reply(dict(version=1,ok=True))

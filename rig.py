@@ -9,6 +9,7 @@ import numpy as np
 
 
 def default_rig():
+    """Return approximate starter geometry; these dimensions must be measured on the physical bin."""
     return build_rig(dict(baseline=.26, height=.755, forward=.30, pitch=30.,
                           left_yaw=0., right_yaw=0., left_fov=70., right_fov=70.,
                           left_rotation=0, right_rotation=0, max_skew_ms=18.,
@@ -16,6 +17,7 @@ def default_rig():
 
 
 def build_rig(settings, original=None):
+    """Validate tuning values and derive two pinhole camera models in chassis coordinates."""
     limits = dict(baseline=(.02, 2.), height=(.05, 3.), forward=(-2., 2.),
                   pitch=(-85., 85.), left_yaw=(-90., 90.), right_yaw=(-90., 90.),
                   left_fov=(20., 150.), right_fov=(20., 150.),
@@ -51,6 +53,7 @@ def build_rig(settings, original=None):
 
 
 def load_rig(path):
+    """Read calibration JSON and reject unsupported image sizes, matrices, rotations and timing bounds."""
     with open(path) as src:
         rig = json.load(src)
     size = rig["image_size"]
@@ -72,6 +75,7 @@ def load_rig(path):
 
 
 def save_rig(path, rig):
+    """Atomically replace the calibration JSON via a temporary file in the same directory."""
     target = Path(path)
     temporary = target.with_suffix(target.suffix + ".tmp")
     temporary.write_text(json.dumps(rig, indent=2) + "\n")
@@ -79,6 +83,7 @@ def save_rig(path, rig):
 
 
 def orient(image, degrees):
+    """Rotate a BGR image clockwise by a validated multiple of 90 degrees."""
     turns = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180,
              270: cv2.ROTATE_90_COUNTERCLOCKWISE}
     return cv2.rotate(image, turns[degrees]) if degrees else image

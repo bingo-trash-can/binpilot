@@ -8,27 +8,37 @@ import numpy as np
 
 
 def rotation(axis, degrees):
+    """Return a 3x3 rotation matrix about axis 0/1/2 for an angle in degrees."""
     vector = np.zeros(3)
     vector[axis] = math.radians(degrees)
     return cv2.Rodrigues(vector)[0]
 
 
 class Blob(NamedTuple):
+    """Motion candidate: contour area in pixels, center (u,v), and bounding rectangle (x,y,w,h)."""
     area: float
     center: tuple
     box: tuple
 
 
 class MotionDetector:
+    """Find foreground motion using OpenCV MOG2; no semantic trash classifier or model weights."""
     def __init__(self):
+        """Create a fresh background model."""
         self.reset_background()
 
     def reset_background(self):
+        """Discard the learned scene; suppress candidates on the next warm-up frame."""
         self.model = cv2.createBackgroundSubtractorMOG2(detectShadows=False)
         self.ready = False
 
     def candidates(self, image):
-        mask = self.model.apply(image, learningRate=.012)
+        """Return up to ten compact foreground blobs after noise and shape filtering."""
+        # Foreground modeling dominates Pi CPU time. Detect at reduced resolution,
+        # then map pixel coordinates back before using the original calibration.
+        scale = min(1., 320 / max(image.shape[:2]))
+        small = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else image
+        mask = self.model.apply(small, learningRate=.012)
         if not self.ready:
             self.ready = True
             return []
@@ -38,12 +48,16 @@ class MotionDetector:
         for contour in contours:
             area = cv2.contourArea(contour)
             x, y, w, h = cv2.boundingRect(contour)
-            if 5 <= area <= mask.size * .08 and max(w, h) < 4 * min(w, h):
-                blobs.append(Blob(area, (x + (w-1)/2, y + (h-1)/2), (x, y, w, h)))
+            if 5 * scale**2 <= area <= mask.size * .08 and max(w, h) < 4 * min(w, h):
+                blobs.append(Blob(area / scale**2,
+                                  ((x + w/2)/scale - .5, (y + h/2)/scale - .5),
+                                  tuple(round(v/scale) for v in (x, y, w, h))))
         return sorted(blobs, reverse=True)[:10]
 
 class Eye(MotionDetector):
+    """A motion detector with lens intrinsics and a body-to-optical projection matrix."""
     def __init__(self, calibration):
+        """Build projection from the camera mount pose and load lens calibration."""
         super().__init__()
         h, p, r = calibration["heading_pitch_roll"]
         mount = rotation(2, h) @ rotation(0, p) @ rotation(1, r)
@@ -54,11 +68,14 @@ class Eye(MotionDetector):
         self.dist = np.array(calibration["distortion"], float)
 
     def normalize(self, xy):
+        """Undistort a pixel center into normalized optical coordinates for triangulation."""
         return cv2.undistortPoints(np.array([[xy]], float), self.k, self.dist).reshape(2)
 
 
 class Tracker:
+    """Track one stereo object in a local motion-compensated frame and predict its rim crossing."""
     def __init__(self, calibration, rim=.70, gravity=9.81):
+        """Initialize two eyes, an eight-observation history and an arbitrary local odometry origin."""
         self.eyes = [Eye(calibration[name]) for name in ("left", "right")]
         self.history = deque(maxlen=8)
         self.rim = rim
@@ -72,6 +89,7 @@ class Tracker:
         self.reason = "waiting for motion"
 
     def observe(self, pair, body_velocity, yaw_rate, age=0.):
+        """Consume a timestamped pair and body motion; return (body XY offset in metres, seconds remaining), or None."""
         left, right = self.eyes
         moving = np.linalg.norm(body_velocity) > .04 or abs(yaw_rate) > 2
         if self.was_moving and not moving and (not self.history or pair.time - self.history[-1][0] > .15):
@@ -168,6 +186,7 @@ class Tracker:
 
 
 def command(target, limit):
+    """Convert intercept displacement/time to XY speed, preserving direction while capping magnitude."""
     point, remaining = target
     velocity = point / remaining
     speed = np.linalg.norm(velocity)

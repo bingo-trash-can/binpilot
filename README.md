@@ -1,38 +1,54 @@
 # BinPilot
 
-BinPilot steers a bin from two synchronized BGR camera images and bin odometry. It works with the sibling BinGo Simulator on a Mac. The controller never reads the configured throw, overview image, or score.
+BinPilot uses two cameras to track a thrown object, predict where it crosses a bin's rim, and request chassis motion from a VEX V5 Brain. The Pi owns vision and prediction; VEX owns wheel control, encoder feedback and its independent stop watchdog.
 
-## First run
+## Run on the Pi
 
-In the simulator folder, run `.venv/bin/python simulator.py --open`. Keep its terminal open. In a second terminal, from the BinPilot folder:
+Copy this repository to the Pi, then run once as the normal SSH user:
+
+```sh
+bash install_pi.sh
+```
+
+Open **http://bingo01.local:8767/**, or use the Pi's IP. The installer enables the `binpilot` service at boot, listening on all IPv4 interfaces. There is no authentication; keep it on your trusted local network.
+
+Select both physical cameras and the VEX **User** serial port under **Hardware and movement settings**. Save, then click **Start**. After configuration, subsequent boots connect real hardware and start automatic catching without a browser. **Stop** holds the chassis still while keeping cameras and feedback online. Settings changes also stop motion. Automatic operation resumes with Start; a later service restart starts it again.
+
+The normal Pi UI has no dry-run switch. The CLI retains explicit `--dry-run` for development. Missing devices are retried every three seconds when automatic operation is requested; a VEX command rejection stops retries until the problem is corrected and Start is pressed.
+
+**Manual motor test** provides hold-to-move controls. Releasing a button or losing its browser heartbeat stops manual motion. Automatic mode does not depend on the browser. VEX must enforce its own 500 ms watchdog.
+
+## What the monitor means
+
+- **Processing pairs/s** is the rate of stereo observations processed by the vision loop.
+- **Vision / serial / frame age** separate computation, VEX round trips and host-delivery-to-command latency. Host delivery time is not the camera's exposure timestamp.
+- **Browser refresh fps** measures displayed JPEG refreshes, which can include duplicate frames. Preview networking does not pace the vision loop.
+- Amber boxes show moving candidates; green boxes identify a stereo match and estimated range. One camera supports preview/manual checks but cannot automatically intercept.
+
+## Recognition and limits
+
+OpenCV MOG2 detects motion; there is no YOLO model or semantic trash classifier. Candidates are associated across cameras and time, triangulated, compensated using reported chassis motion, then fitted to a gravity-based trajectory. NumPy solves the descending rim crossing; the Pi sends body-relative `vx`, `vy` and optional `omega` rather than individual wheel speeds.
+
+Foreground detection uses a maximum 320-pixel image dimension for Pi performance, mapping results back to calibrated image coordinates. This trades small-object detail for speed. Capture stays at the calibrated resolution; preview JPEGs are separately resized/compressed. The model assumes ideal gravity, short tracks and accurate camera geometry. It does not guarantee catches or account fully for drag, occlusion, wheel slip or drivetrain acceleration.
+
+## Development and simulator
+
+All BinPilot-owned code is in this repository. Required libraries: Python 3.11+, NumPy, OpenCV and pyserial. The web UI uses local files only; no Node build or cloud service is required.
 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python -m unittest -v
-.venv/bin/python binpilot.py --observe
+.venv/bin/python -m unittest -q
 ```
 
-The console prints an IDLE line when stereo frames arrive and stays quiet until tracking changes. TRACK means a candidate is being checked. DRIVE or PREDICT shows the estimated rim offset relative to the bin (+X right, +Y forward), time remaining, and requested speed. NO REACH means the predicted offset exceeds top speed times remaining time plus usable rim clearance (default 0.20 m, adjustable with `--catch-margin`), so the bin stops. HOLD indicates a camera timing or stream problem. Use `--jsonl` for per-frame diagnostics. Launch paper from the dashboard. For a reproducible lateral throw use X **0.30 m**, Y **2.42 m**, with the other default studio settings. Observe mode holds the bin stopped.
+For the separate BinGo simulator, start its server, then run `.venv/bin/python binpilot.py --observe`. Remove `--observe` to enable simulated interception. Physical Pi operation does not require the simulator checkout.
 
-Press Ctrl-C, reset the simulator, run `.venv/bin/python binpilot.py`, then repeat the same throw after a few idle frames. Look for DRIVE followed by the measured peak speed and check the dashboard outcome. Use one controller at a time. A harder throw can exceed the drivetrain’s acceleration or leave the camera view.
+Tests use synthetic frames, mocked hardware and a local HTTP server. They do not establish physical catch accuracy. The optional JavaScript syntax check runs when Node is installed. CI runs the suite on Linux. Generated calibration, device selections, logs, environments and recordings are ignored by Git; do not add local credentials.
 
-TCP is the default (HTTP 8765, Brain 8766). To exercise the virtual serial protocol instead, pass `--serial /dev/ttysNNN` using the actual device printed at simulator startup. Use `--help` for endpoint overrides. If you change bin height, gravity or speed limit in the dashboard, match them with `--rim`, `--gravity` and `--max-speed`. Restart the controller after changing settings or losing a connection.
+## Documentation
 
-## How it works
-
-- **adapters.py** reads both MJPEG streams on separate threads and returns the newest matching frame ID and simulator timestamp. It also implements bounded request/reply communication over TCP or serial.
-- **tracking.py** uses OpenCV's MOG2 foreground model to find moving regions regardless of object category. It compares candidate size and stereo reprojection error, triangulates with the calibrated camera mounts, and uses recent motion to associate observations. The tracker integrates measured body velocity and yaw rate between frames to account for camera motion. Its coordinate origin is arbitrary.
-- The tracker fits horizontal velocity and a vertical parabola under known gravity. It requires motion toward the bin, checks fit residuals, and solves for the descending crossing of the rim plane. Drive velocity is the remaining horizontal displacement divided by time left, bounded by the configured speed. BinPilot requests stop on missing observations or an invalid prediction. The Brain watchdog covers connection loss.
-
-The fit assumes a point object and ideal gravity. Real trash has size and drag. The simulator also models both, so its independently scored catch can differ from the predicted center crossing. Moving backgrounds or multiple moving objects can confuse the single-target foreground tracker.
-
-## Raspberry Pi and VEX
-
-Use [PI-SETUP.md](PI-SETUP.md) for installation, SSH port forwarding, one/two-camera tuning, image rotation, timing adjustment, dry-run packet logs and physical serial operation.
-
-Share [VEX-TEAM.md](VEX-TEAM.md) with the drivetrain team for **Communication Format v1**, including mandatory version fields, units, request/reply validation and watchdog behavior. Restart both simulator and controller after updating; unversioned peers are rejected.
-
-For local camera tuning, run `.venv/bin/python binpilot.py --usb 0 1 --tune --calibration rig.json` and open **http://127.0.0.1:8767/**. For one camera, replace `--usb 0 1` with `--webcam 0`. Tuning is always dry-run, with assumed zero chassis feedback. It saves estimated geometry, so physical range checks remain necessary.
-
-For simulator testing, run BinPilot normally and open the same vision page. Refresh the simulator dashboard and use **BinPilot practice throw** for a throw relative to the current bin position. Normal Launch trash uses the form's configured coordinates. Use `--dry-run --command-log commands.jsonl` to inspect every requested drive and stop without connecting to the simulated Brain. Keep the bin stationary in that mode.
+- [First run](PI-FIRST-RUN.md): connect both cameras/VEX, tune, test, start and stop.
+- [Pi setup and troubleshooting](PI-SETUP.md): deployment, service commands, timing and CLI options.
+- [Code guide](CODE-GUIDE.md): module map, processing/control lifecycle and HTTP API.
+- [Communication Format v1](VEX-TEAM.md): exact firmware contract.
+- [VEX reference notes](vex/README.md): supplied firmware and known integration limitations.

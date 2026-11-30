@@ -41,7 +41,9 @@ document.getElementById('rig').onsubmit=async e=>{
 
 
 class Tuner:
+    """Validate and atomically persist approximate geometry while tracking live-update versions."""
     def __init__(self, path, calibration):
+        """Require editable approximate calibration; measured calibrations remain read-only here."""
         if "tuning" not in calibration:
             raise ValueError("Measured calibration has no approximate tuning controls. Use a new --calibration file for --tune.")
         self.path = path
@@ -50,10 +52,12 @@ class Tuner:
         self.version = 0
 
     def settings(self):
+        """Return a locked copy of the browser-editable settings."""
         with self.lock:
             return dict(self.calibration["tuning"])
 
     def update(self, settings):
+        """Build and save validated geometry, then increment the version consumed by the camera loop."""
         with self.lock:
             updated = build_rig(dict(settings), self.calibration)
             save_rig(self.path, updated)

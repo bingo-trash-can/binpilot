@@ -37,7 +37,8 @@ def chassis_motion(state):
     return velocity, omega
 
 
-def mono_preview(args, monitor, tuner, brain, rig):
+def mono_preview(args, monitor, tuner, brain, rig, controls=None):
+    """Run one camera with motion boxes, live feedback and optional manual control; no depth prediction."""
     cap = cv2.VideoCapture(args.webcam)
     detector = MotionDetector()
     version = -1
@@ -45,7 +46,7 @@ def mono_preview(args, monitor, tuner, brain, rig):
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, rig["image_size"][0])
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, rig["image_size"][1])
         cap.set(cv2.CAP_PROP_FPS, rig.get("fps", 30))
-        while True:
+        while not controls or not controls.shutdown.is_set():
             ok, image = cap.read()
             if not ok:
                 raise OSError("No webcam frames. Check device index and camera permission.")
@@ -54,17 +55,28 @@ def mono_preview(args, monitor, tuner, brain, rig):
                 version = tuner.version
                 detector.reset_background()
             image = orient(image, rig["left"].get("rotation", 0))
-            brain.request("stop")
+            serial_start = time.monotonic()
+            state = brain.request("state")
+            serial_ms = (time.monotonic()-serial_start)*1000
+            velocity, omega = chassis_motion(state)
+            packet = controls.select({'type': 'stop'}) if controls else {'type': 'stop'}
+            reply = brain.request(packet['type'], **{k: v for k, v in packet.items() if k != 'type'})
             monitor.publish([image], [detector.candidates(image)], None, "Motion only | range unavailable")
-            monitor.status = dict(mode="single camera / dry-run", command={"version": VERSION, "type": "stop"},
+            monitor.status = dict(mode="single camera / dry-run" if args.dry_run else "single camera / connected",
+                                  measured_body_velocity=velocity.tolist(), measured_yaw_rate=omega, assumed_feedback=state.get("assumed_feedback", []),
+                                  command=dict(version=VERSION, **packet), reply=reply,
+                                  control_mode=controls.mode if controls else "observe",
                                   reason="Stereo depth required for interception",
                                   recent_commands=list(brain.journal.recent)[-4:])
     finally:
         cap.release()
 
 
-def run(args):
-    monitor = cameras = brain = journal = None
+def run(args, monitor=None, controls=None):
+    """Own camera and Brain resources, process frames, select commands and stop in finally. A supplied monitor survives reconnects."""
+    cv2.setNumThreads(1)
+    owns_monitor = monitor is None
+    cameras = brain = journal = None
     tuner = None
     rig = None
     try:
@@ -75,16 +87,26 @@ def run(args):
             tuner = Tuner(args.calibration, rig)
         elif args.calibration:
             rig = load_rig(args.calibration)
+        if controls and rig and 'tuning' in rig:
+            tuner = Tuner(args.calibration, rig)
         journal = CommandLog(args.command_log, args.show_commands or args.dry_run, args.dry_run)
-        monitor = Preview(args.preview_port, tuner) if args.preview_port else None
+        if owns_monitor:
+            monitor = Preview(args.preview_port, tuner) if args.preview_port else None
+        elif monitor:
+            monitor.tuner = tuner
         if monitor:
             print(f"BinPilot vision  http://127.0.0.1:{args.preview_port}/", file=sys.stderr, flush=True)
-        brain = DryBrain(journal) if args.dry_run else Brain(args.host, args.port, args.serial, journal)
+        brain = DryBrain(journal) if args.dry_run else Brain(args.host, args.port, args.serial, journal, args.allow_missing_feedback)
         brain.request("stop")
+        if args.allow_missing_feedback:
+            print("Feedback fallback enabled: omitted/null motion is assumed zero; no visual odometry.", flush=True)
         if args.webcam is not None:
-            return mono_preview(args, monitor, tuner, brain, rig or default_rig())
+            return mono_preview(args, monitor, tuner, brain, rig or default_rig(), controls)
         cameras = UsbCameras(args.usb, args.calibration) if args.usb else SimCameras(args.camera_url)
         tracker = Tracker(cameras.calibration, args.rim, args.gravity)
+        rate_start = time.monotonic()
+        processed = 0
+        processing_fps = 0.
         last = previous = None
         peak = 0.
         version = tuner.version if tuner else None
@@ -93,14 +115,20 @@ def run(args):
             if args.observe:
                 mode += " / stop-only observe"
             print(f"BinPilot  |  {mode}  |  Waiting for stereo frames", flush=True)
-        while True:
+        while not controls or not controls.shutdown.is_set():
+            cycle_start = time.monotonic()
+            vision_ms = 0.
+            if tracker.rim != args.rim:
+                tracker = Tracker(cameras.calibration, args.rim, args.gravity)
             if tuner and version != tuner.version:
                 cameras.configure(tuner.calibration)
                 tracker = Tracker(cameras.calibration, args.rim, args.gravity)
                 last = None
                 version = tuner.version
             pair = cameras.read_pair()
+            serial_start = time.monotonic()
             state = brain.request("state")
+            serial_ms = (time.monotonic()-serial_start)*1000
             velocity, omega = chassis_motion(state)
             target = None
             reason = "camera stream interrupted or no pair within timing tolerance"
@@ -113,7 +141,10 @@ def run(args):
                 elif last is not None and not 0 < pair.time - last <= .25:
                     reason = "camera clock paused or restarted"
                 else:
+                    vision_start = time.monotonic()
                     target = tracker.observe(pair, velocity, omega, age)
+                    vision_ms = (time.monotonic()-vision_start)*1000
+                    processed += 1
                     reason = tracker.reason
                 if reason in ("stale stereo frame", "camera clock paused or restarted"):
                     tracker = Tracker(cameras.calibration, args.rim, args.gravity)
@@ -125,7 +156,16 @@ def run(args):
             packet = {"type": "stop"}
             if target and not args.observe and not unreachable:
                 packet = dict(type="drive", vx=float(speed[0]), vy=float(speed[1]), frame="body")
+            if controls:
+                packet = controls.select(packet, fresh=bool(pair and age <= .15))
+            serial_start = time.monotonic()
             reply = brain.request(packet["type"], **{key: value for key, value in packet.items() if key != "type"})
+            serial_ms += (time.monotonic()-serial_start)*1000
+            now = time.monotonic()
+            if now-rate_start >= 1:
+                processing_fps = processed/(now-rate_start)
+                processed = 0
+                rate_start = now
             status = ("PREDICT" if args.observe else "DRIVE") if target else "IDLE"
             if unreachable:
                 status = "NO REACH"
@@ -133,11 +173,22 @@ def run(args):
                 status = "TRACK"
             elif not target and ("camera" in reason or "stale" in reason):
                 status = "HOLD"
+            if controls:
+                if controls.mode == 'manual':
+                    status = 'MANUAL'
+                elif target and not unreachable and controls.mode == 'observe':
+                    status = 'PREDICT'
             if monitor:
                 monitor.status = dict(mode="dry-run" if args.dry_run else "connected",
                                       state=status, reason=reason if not target else None,
-                                      command=dict(version=VERSION, **packet), measured_body_velocity=velocity.tolist(),
-                                      measured_yaw_rate=omega,
+                                      command=dict(version=VERSION, **packet), reply=reply,
+                                      control_mode=controls.mode if controls else None,
+                                      intercept=target[0].tolist() if target else None,
+                                      seconds=target[1] if target else None, measured_body_velocity=velocity.tolist(),
+                                      measured_yaw_rate=omega, assumed_feedback=state.get("assumed_feedback", []),
+                                      performance=dict(processing_fps=round(processing_fps,1), vision_ms=round(vision_ms,1),
+                                                       serial_ms=round(serial_ms,1), loop_ms=round((now-cycle_start)*1000,1),
+                                                       frame_age_ms=round((now-pair.received)*1000,1) if pair else None),
                                       camera_timing=getattr(cameras, "stats", {}),
                                       calibration=cameras.calibration.get("calibration_kind", "supplied"),
                                       recent_commands=list(journal.recent)[-4:])
@@ -180,21 +231,25 @@ def run(args):
             brain.close()
         if cameras:
             cameras.closed = True
-        if monitor:
+            if isinstance(cameras, UsbCameras):
+                cameras.close()
+        if monitor and owns_monitor:
             monitor.close()
         if journal:
             journal.close()
 
 
 def camera_device(value):
+    """Convert a numeric camera index to int while preserving device-path strings."""
     return int(value) if value.isdecimal() else value
 
 
-def parse_args():
+def parse_args(argv=None):
+    """Parse CLI or supplied arguments and reject incompatible camera, transport and tuning modes."""
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--usb", nargs=2, type=camera_device, metavar=("LEFT", "RIGHT"))
-    source.add_argument("--webcam", type=camera_device, help="One camera motion preview; always dry-run")
+    source.add_argument("--webcam", type=camera_device, help="One camera motion preview; --serial enables real feedback and stop commands")
     parser.add_argument("--calibration", help="Physical rig settings JSON")
     parser.add_argument("--tune", action="store_true", help="Browser camera tuning; always dry-run")
     parser.add_argument("--dry-run", action="store_true", help="Print commands with stationary feedback; no Brain connection")
@@ -209,13 +264,15 @@ def parse_args():
     parser.add_argument("--observe", action="store_true", help="Predict but send stop")
     parser.add_argument("--rim", type=float, default=.70, help="Rim height above floor in metres")
     parser.add_argument("--catch-margin", type=float, default=.20, help="Usable rim clearance in metres")
+    parser.add_argument("--allow-missing-feedback", action="store_true",
+                        help="Use camera tracking with zero assumed motion for omitted/null VEX feedback; no visual odometry")
     parser.add_argument("--gravity", type=float, default=9.81)
     parser.add_argument("--max-speed", type=float, default=2.)
-    args = parser.parse_args()
-    if args.webcam is not None or args.tune or (args.usb and args.observe and not args.serial):
+    args = parser.parse_args(argv)
+    if (args.webcam is not None and not args.serial) or args.tune or (args.usb and args.observe and not args.serial):
         args.dry_run = True
     if args.dry_run and args.serial:
-        parser.error("--dry-run, --webcam and --tune cannot be combined with --serial")
+        parser.error("--dry-run and --tune cannot be combined with --serial")
     if args.tune:
         if not args.usb and args.webcam is None:
             parser.error("--tune requires --usb LEFT RIGHT or --webcam DEVICE")

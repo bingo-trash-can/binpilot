@@ -177,5 +177,32 @@ class HardwareTest(unittest.TestCase):
                 brain.assert_not_called()
             events = [json.loads(line) for line in Path(path).read_text().splitlines()]
             self.assertGreaterEqual(len(events), 4)
-            self.assertTrue(all(e["packet"] == {"version": 1, "type": "stop"} for e in events))
+            self.assertTrue(all(e["packet"]["type"] in ("state", "stop") for e in events))
+            self.assertEqual(events[-1]["packet"], {"version": 1, "type": "stop"})
             self.assertTrue(camera.released)
+
+
+    def test_single_camera_connected_uses_real_feedback_and_stop(self):
+        class Camera:
+            def set(self, *args):
+                pass
+            def read(self):
+                if getattr(self, "read_once", False):
+                    raise KeyboardInterrupt()
+                self.read_once = True
+                return True, np.zeros((480, 640, 3), np.uint8)
+            def release(self):
+                pass
+        with patch("sys.argv", ["binpilot.py", "--webcam", "0", "--serial", "/fake"]), \
+                patch("binpilot.cv2.VideoCapture", return_value=Camera()), \
+                patch("binpilot.Preview") as preview, patch("binpilot.Brain") as brain:
+            brain.return_value.request.return_value = dict(version=1,ok=True,body_velocity=[.12,-.2],omega=3.)
+            args = parse_args()
+            self.assertFalse(args.dry_run)
+            with self.assertRaises(KeyboardInterrupt):
+                run(args)
+            requests = [call.args[0] for call in brain.return_value.request.call_args_list]
+            self.assertEqual(requests, ["stop", "state", "stop", "stop"])
+            self.assertEqual(preview.return_value.status["measured_body_velocity"], [.12,-.2])
+            self.assertEqual(preview.return_value.status["mode"], "single camera / connected")
+            brain.return_value.close.assert_called_once()

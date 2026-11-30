@@ -1,3 +1,4 @@
+"""Synthetic stereo flight tests with chassis motion; no physical-camera validation."""
 import unittest
 
 import cv2
